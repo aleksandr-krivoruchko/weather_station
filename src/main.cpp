@@ -40,6 +40,11 @@ const float LON = 36.028124;
 const unsigned long WEATHER_MS = 900000;	 // погода раз на 15 хв
 const unsigned long WEATHER_RETRY = 60000; // якщо не вийшло — повтор за 1 хв
 const unsigned long WIFI_RETRY_MS = 30000; // повторне підключення раз на 30 с
+// NEW v4: Telegram
+const unsigned long TG_POLL_MS = 3000; // як часто питаємо Telegram про нові повідомлення
+const float ALERT_HIGH = 24.0;			// сповіщення «жарко»
+const float ALERT_LOW = 16.0;				// сповіщення «холодно»
+const float ALERT_HYST = 1.0;				// «повернулось у норму» — на 1 °C всередину
 
 enum Zone
 {
@@ -487,6 +492,171 @@ void handleButton(unsigned long now)
 	}
 }
 
+// ================= NEW v4: Telegram =================
+WiFiClientSecure tgClient; // одне з'єднання на весь час роботи
+HTTPClient tgHttp;
+unsigned long lastTgPoll = 0;
+long long tgOffset = 0; // номер наступного повідомлення, яке хочемо отримати
+bool tgSynced = false;	// чи пропустили старі повідомлення після ввімкнення
+String tgPending = "";	// повідомлення, які ще треба надіслати
+bool bootMsgQueued = false;
+
+enum Alert
+{
+	AL_NONE,
+	AL_HIGH,
+	AL_LOW
+};
+Alert alertState = AL_NONE;
+
+// Будь-який запит до Telegram: method — назва функції API, body — JSON.
+// Повертає відповідь сервера або порожній рядок, якщо не вийшло
+String tgRequest(const char *method, const String &body)
+{
+	String url = String("https://api.telegram.org/bot") + TG_TOKEN + "/" + method;
+	if (!tgHttp.begin(tgClient, url))
+		return "";
+	tgHttp.addHeader("Content-Type", "application/json");
+	int code = tgHttp.POST(body);
+	String resp = "";
+	if (code == 200)
+		resp = tgHttp.getString();
+	else
+		Serial.printf("Telegram: помилка HTTP %d\n", code);
+	tgHttp.end();
+	return resp;
+}
+
+bool tgSend(const String &text)
+{
+	JsonDocument doc;
+	doc["chat_id"] = TG_CHAT_ID;
+	doc["text"] = text;
+	JsonObject kb = doc["reply_markup"].to<JsonObject>(); // кнопка під полем введення
+	kb["keyboard"][0][0]["text"] = "🌡 Статус";
+	kb["resize_keyboard"] = true;
+
+	String body;
+	serializeJson(doc, body);
+	return tgRequest("sendMessage", body).length() > 0;
+}
+
+// Ставить повідомлення в чергу: надішлеться, щойно буде зв'язок
+void tgQueue(const String &text)
+{
+	if (tgPending.length() > 1000)
+		return; // захист від переповнення, якщо інтернету довго немає
+	if (tgPending.length() > 0)
+		tgPending += "\n";
+	tgPending += text;
+}
+
+String statusText()
+{
+	char buf[320];
+	int n = 0;
+	if (isnan(tempC))
+		n += snprintf(buf + n, sizeof(buf) - n, "🏠 Кімната: датчик ще не відповів");
+	else
+		n += snprintf(buf + n, sizeof(buf) - n, "🏠 Кімната: %.1f °C, %.0f %%", tempC, hum);
+
+	if (isnan(outTemp))
+		n += snprintf(buf + n, sizeof(buf) - n, "\n\n🌤 Надворі: немає даних");
+	else
+		n += snprintf(buf + n, sizeof(buf) - n, "\n\n🌤 Надворі: %.1f °C, %.0f %%, %s",
+						  outTemp, outHum, weatherText(outCode, true));
+
+	if (!isnan(tMin))
+		snprintf(buf + n, sizeof(buf) - n, "\n\n📉 Мін: %.1f °C   📈 Макс: %.1f °C", tMin, tMax);
+	return String(buf);
+}
+
+void tgHandleMessage(long long chatId, const String &text)
+{
+	if (chatId != TG_CHAT_ID) // чужі повідомлення ігноруємо
+	{
+		Serial.printf("Telegram: повідомлення від чужого chat_id %lld: %s\n", chatId, text.c_str());
+		return;
+	}
+	Serial.printf("Telegram: отримано \"%s\"\n", text.c_str());
+
+	if (text == "/status" || text == "🌡 Статус")
+		tgSend(statusText());
+	else
+		tgSend("Команди:\n/status — показники станції\nАбо натисни кнопку «🌡 Статус» внизу.");
+}
+
+void tgPoll()
+{
+	JsonDocument req;
+	req["offset"] = tgSynced ? tgOffset : -1; // -1 = лише останнє, а все старіше Telegram забуде
+	req["limit"] = 5;
+	req["timeout"] = 0;
+	String body;
+	serializeJson(req, body);
+
+	String resp = tgRequest("getUpdates", body);
+	if (resp.length() == 0)
+		return;
+
+	JsonDocument doc;
+	if (deserializeJson(doc, resp))
+		return;
+
+	for (JsonObject u : doc["result"].as<JsonArray>())
+	{
+		tgOffset = u["update_id"].as<long long>() + 1; // наступного разу — лише новіші
+		if (!tgSynced)
+			continue; // старі повідомлення після ввімкнення пропускаємо
+		JsonObject msg = u["message"];
+		if (msg.isNull())
+			continue;
+		tgHandleMessage(msg["chat"]["id"].as<long long>(), msg["text"] | "");
+	}
+	tgSynced = true;
+}
+
+void tgCheck(unsigned long now)
+{
+	if (WiFi.status() != WL_CONNECTED)
+		return;
+	if (now - lastTgPoll < TG_POLL_MS)
+		return;
+	lastTgPoll = now;
+
+	if (tgPending.length() > 0 && TG_CHAT_ID != 0)
+	{
+		if (tgSend(tgPending))
+			tgPending = ""; // не вийшло — спробуємо через 3 с
+	}
+	tgPoll();
+}
+
+// Перевіряє межі й ставить сповіщення в чергу. Гістерезис, як у кольорі RGB
+void checkAlert(float t)
+{
+	char buf[80];
+	if (alertState != AL_HIGH && t >= ALERT_HIGH)
+	{
+		alertState = AL_HIGH;
+		snprintf(buf, sizeof(buf), "🔥 У кімнаті %.1f °C — жарко!", t);
+		tgQueue(buf);
+	}
+	else if (alertState != AL_LOW && t <= ALERT_LOW)
+	{
+		alertState = AL_LOW;
+		snprintf(buf, sizeof(buf), "❄️ У кімнаті %.1f °C — холодно!", t);
+		tgQueue(buf);
+	}
+	else if ((alertState == AL_HIGH && t <= ALERT_HIGH - ALERT_HYST) ||
+				(alertState == AL_LOW && t >= ALERT_LOW + ALERT_HYST))
+	{
+		alertState = AL_NONE;
+		snprintf(buf, sizeof(buf), "✅ Температура в нормі: %.1f °C", t);
+		tgQueue(buf);
+	}
+}
+
 // ================= Датчик =================
 void readSensor()
 {
@@ -526,6 +696,7 @@ void readSensor()
 		saveMinMax();
 
 	zone = nextZone(zone, t);
+	checkAlert(t); // NEW v4
 	Serial.printf("T=%.1f C  H=%.0f %%  min=%.1f  max=%.1f  OUT=%.1f C\n",
 					  tempC, hum, tMin, tMax, outTemp);
 	showZone();
@@ -543,6 +714,11 @@ void wifiCheck(unsigned long now)
 						  WiFi.localIP().toString().c_str(), WiFi.RSSI());
 		MDNS.begin("meteo");					  // ім'я meteo.local (працює не на всіх телефонах)
 		lastWeatherTry = now - WEATHER_MS; // погоду просимо одразу, без 15 хв очікування
+		if (!bootMsgQueued)					  // NEW v4: лише один раз після ввімкнення
+		{
+			bootMsgQueued = true;
+			tgQueue("✅ Станція увімкнена. Сторінка: http://" + WiFi.localIP().toString());
+		}
 		if (screen == SCR_NET)
 			drawScreen();
 	}
@@ -696,7 +872,9 @@ void setup()
 	server.on("/", handleRoot);
 	server.on("/api", handleApi);
 	server.begin();
-
+	tgClient.setInsecure(); // NEW v4
+	tgHttp.setReuse(true);	// тримаємо з'єднання відкритим між запитами
+	tgHttp.setTimeout(4000);
 	lastActivity = millis();
 	drawScreen();
 	Serial.println("PIR прогрівається ~1 хв, перші спрацювання можуть бути хибними");
@@ -710,7 +888,7 @@ void loop()
 	server.handleClient(); // NEW: відповідаємо браузеру, якщо він щось питав
 	wifiCheck(now);		  // NEW
 	weatherCheck(now);	  // NEW
-
+	tgCheck(now);			  // NEW v4
 	if (digitalRead(PIR_PIN) == HIGH)
 		wake();
 	else if (screenOn && now - lastActivity >= SCREEN_ON_MS)
